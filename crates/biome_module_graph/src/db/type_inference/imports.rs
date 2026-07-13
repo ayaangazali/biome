@@ -1,17 +1,17 @@
-use super::{InferredModuleTypes, globals::resolve_global_type_id, resolver::ResolutionCtx};
-use crate::db::queries::infer_module_types;
+//! Cross-module import, export, and namespace resolution.
+
+use super::{InferredModuleTypes, resolver::ResolutionCtx};
 use crate::module_graph::{ModuleInfo, ModuleInfoKind};
 use crate::{JsExport, JsImport, JsOwnExport, ModuleDb, ResolvedPath};
 use biome_js_type_info::{
-    ImportSymbol, Path, ResolvedTypeId, TypeImportQualifier, TypeResolverLevel,
-    interned_types::{
-        InternedNamespace as InferredNamespace, LocalTypeHandle, LocalTypeId, ModuleKey,
-        TypeData as InferredTypeData, TypeMember as InferredTypeMember,
-        TypeMemberKind as InferredTypeMemberKind,
+    ImportSymbol, Path, TypeId, TypeImportQualifier,
+    resolved::{
+        InferredLocalTypeHandle, InferredLocalTypeId, InferredModuleKey, InferredNamespace,
+        InferredTypeData, InferredTypeMember, InferredTypeMemberKind,
     },
 };
 use biome_rowan::Text;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use salsa::plumbing::AsId;
 
 const MAX_EXPORT_RESOLUTION_STEPS: usize = 1024;
@@ -19,7 +19,7 @@ const MAX_EXPORT_RESOLUTION_STEPS: usize = 1024;
 struct NamespaceExportCollection {
     names: Vec<Text>,
     seen_names: FxHashSet<String>,
-    seen_modules: FxHashSet<ModuleKey>,
+    seen_modules: FxHashSet<InferredModuleKey>,
     stack: Vec<(ModuleInfo, bool)>,
     remaining_steps: usize,
 }
@@ -38,7 +38,7 @@ impl NamespaceExportCollection {
 
 #[derive(Clone, PartialEq)]
 struct ExportIdentity {
-    module: ModuleKey,
+    module: InferredModuleKey,
     own_export: JsOwnExport,
 }
 
@@ -48,9 +48,13 @@ struct ResolvedExport<'db> {
 }
 
 enum ExportResolution<'db> {
+    /// No matching export exists.
     Missing,
+    /// One export was found.
     Resolved(ResolvedExport<'db>),
+    /// More than one star export provides different matches.
     Ambiguous,
+    /// The step limit prevented a reliable answer.
     Indeterminate,
 }
 
@@ -64,22 +68,14 @@ impl<'db> ResolutionCtx<'db, '_> {
         &mut self,
         qualifier: &TypeImportQualifier,
     ) -> InferredTypeData<'db> {
-        self.resolve_import_qualifier(qualifier)
-    }
-
-    fn resolve_import_qualifier(&self, qualifier: &TypeImportQualifier) -> InferredTypeData<'db> {
         let Some(module) = self.module_for_resolved_path(&qualifier.resolved_path) else {
             return InferredTypeData::Unknown;
         };
 
-        let Some(imported_types) = self.import_types.get(&qualifier.resolved_path) else {
-            return infer_module_types(self.db, module)
-                .map_or(InferredTypeData::Unknown, |types| {
-                    self.resolve_import_symbol(module, &types, &qualifier.symbol)
-                });
-        };
-
-        self.resolve_import_symbol(module, imported_types, &qualifier.symbol)
+        self.infer_imported_module(module)
+            .map_or(InferredTypeData::Unknown, |types| {
+                self.resolve_import_symbol(module, &types, &qualifier.symbol)
+            })
     }
 
     fn module_for_resolved_path(&self, resolved_path: &ResolvedPath) -> Option<ModuleInfo> {
@@ -105,7 +101,7 @@ impl<'db> ResolutionCtx<'db, '_> {
     fn resolve_js_import(&self, import: &JsImport) -> InferredTypeData<'db> {
         self.module_for_resolved_path(&import.resolved_path)
             .and_then(|module| {
-                infer_module_types(self.db, module)
+                self.infer_imported_module(module)
                     .map(|types| self.resolve_import_symbol(module, &types, &import.symbol))
             })
             .unwrap_or(InferredTypeData::Unknown)
@@ -120,13 +116,13 @@ impl<'db> ResolutionCtx<'db, '_> {
 
         collection
             .seen_modules
-            .insert(ModuleKey::new(module.as_id()));
+            .insert(InferredModuleKey::new(module.as_id()));
         if !self.collect_namespace_members(module, true, &mut collection) {
             return InferredTypeData::Unknown;
         }
 
         while let Some((module, include_default)) = collection.stack.pop() {
-            let module_key = ModuleKey::new(module.as_id());
+            let module_key = InferredModuleKey::new(module.as_id());
             if collection.seen_modules.contains(&module_key) {
                 continue;
             }
@@ -136,9 +132,9 @@ impl<'db> ResolutionCtx<'db, '_> {
             collection.remaining_steps -= 1;
             collection.seen_modules.insert(module_key);
 
-            if infer_module_types(self.db, module).is_none() {
+            let Some(_inferred_types) = self.infer_imported_module(module) else {
                 return InferredTypeData::Unknown;
-            }
+            };
 
             if !self.collect_namespace_members(module, include_default, &mut collection) {
                 return InferredTypeData::Unknown;
@@ -154,7 +150,7 @@ impl<'db> ResolutionCtx<'db, '_> {
                 }),
                 ExportResolution::Missing | ExportResolution::Ambiguous => {}
                 ExportResolution::Indeterminate => return InferredTypeData::Unknown,
-            };
+            }
         }
 
         InferredTypeData::Namespace(InferredNamespace::new(
@@ -221,14 +217,14 @@ impl<'db> ResolutionCtx<'db, '_> {
         let mut resolved: Option<ResolvedExport<'db>> = None;
         let mut remaining_steps = MAX_EXPORT_RESOLUTION_STEPS;
 
-        seen.insert((ModuleKey::new(module.as_id()), name.to_string()));
+        seen.insert((InferredModuleKey::new(module.as_id()), name.to_string()));
         match self.resolve_export_name_in_module(module, inferred_types, name, &mut stack) {
             ExportResolutionStep::Continue => {}
             ExportResolutionStep::Resolved(candidate) => resolved = Some(candidate),
         }
 
         while let Some((module, name)) = stack.pop() {
-            if !seen.insert((ModuleKey::new(module.as_id()), name.clone())) {
+            if !seen.insert((InferredModuleKey::new(module.as_id()), name.clone())) {
                 continue;
             }
             if remaining_steps == 0 {
@@ -236,7 +232,7 @@ impl<'db> ResolutionCtx<'db, '_> {
             }
             remaining_steps -= 1;
 
-            let Some(inferred_types) = infer_module_types(self.db, module) else {
+            let Some(inferred_types) = self.infer_imported_module(module) else {
                 continue;
             };
 
@@ -264,7 +260,7 @@ impl<'db> ResolutionCtx<'db, '_> {
         name: &str,
         stack: &mut Vec<(ModuleInfo, String)>,
     ) -> ExportResolutionStep<'db> {
-        let module_key = ModuleKey::new(module.as_id());
+        let module_key = InferredModuleKey::new(module.as_id());
         let ModuleInfoKind::Js(js_info) = module.kind(self.db) else {
             return ExportResolutionStep::Continue;
         };
@@ -336,29 +332,20 @@ impl<'db> ResolutionCtx<'db, '_> {
 fn inferred_type_from_resolved_id<'db>(
     db: &'db dyn ModuleDb,
     inferred_types: &InferredModuleTypes<'db>,
-    resolved_id: ResolvedTypeId,
+    type_id: TypeId,
 ) -> InferredTypeData<'db> {
-    match resolved_id.level() {
-        TypeResolverLevel::Thin => {
-            let local_type_id = LocalTypeId::new(resolved_id.index());
-            if inferred_types.named_type_ids.contains(&local_type_id) {
-                InferredTypeData::Local(LocalTypeHandle::new(
-                    db,
-                    inferred_types.module_key,
-                    local_type_id,
-                ))
-            } else {
-                inferred_types
-                    .types
-                    .get(resolved_id.index())
-                    .copied()
-                    .unwrap_or(InferredTypeData::Unknown)
-            }
-        }
-        TypeResolverLevel::Global => {
-            let mut resolved_globals = FxHashMap::default();
-            resolve_global_type_id(db, resolved_id.id(), &mut resolved_globals)
-        }
-        TypeResolverLevel::Full | TypeResolverLevel::Import => InferredTypeData::Unknown,
+    let local_type_id = InferredLocalTypeId::new(type_id.index());
+    if inferred_types.named_type_ids.contains(&local_type_id) {
+        InferredTypeData::Local(InferredLocalTypeHandle::new(
+            db,
+            inferred_types.module_key,
+            local_type_id,
+        ))
+    } else {
+        inferred_types
+            .types
+            .get(type_id.index())
+            .copied()
+            .unwrap_or(InferredTypeData::Unknown)
     }
 }

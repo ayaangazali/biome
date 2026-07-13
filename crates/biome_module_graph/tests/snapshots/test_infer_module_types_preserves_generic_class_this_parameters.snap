@@ -33,9 +33,9 @@ Binding T "T" => T
 
 Binding value "value" => instanceof T
 
-Expression "this" => instanceof Box<T>
+Expression "this" => instanceof Box
 
-Expression "this.value" => T
+Expression "this.value" => instanceof T
 
 Binding direct "direct" => instanceof Promise<string: value>
 

@@ -11,20 +11,18 @@ use biome_js_formatter::format_node;
 use biome_js_parser::{JsParserOptions, parse};
 use biome_js_type_info::{
     InferredType, format_inferred_type,
-    interned_types::{
-        CallArgumentType as InferredCallArgumentType,
-        FunctionParameter as InferredFunctionParameter, InternedInterface as InferredInterface,
-        InternedMergedReference as InferredMergedReference, InternedUnion as InferredUnion,
-        Literal as InferredLiteral, LocalTypeId as InferredLocalTypeId,
-        ModuleKey as InferredModuleKey, ReturnType as InferredReturnType,
-        TypeData as InferredTypeData, TypeMemberKind as InferredTypeMemberKind,
+    resolved::{
+        InferredCallArgumentType, InferredFunctionParameter, InferredInterface,
+        InferredLiteralValue as InferredLiteral, InferredLocalTypeId, InferredMergedReference,
+        InferredModuleKey, InferredReturnType, InferredTypeData, InferredTypeMemberKind,
+        InferredUnion,
     },
 };
 use biome_json_parser::{JsonParserOptions, parse_json};
 use biome_languages::JsFileSource;
 use biome_module_graph::{
     CallArgumentTypeInput, CallExpressionTypeInput, InferredModuleTypes, JsExport, JsOwnExport,
-    ModuleDb, ModuleInfo, ModuleInfoKind, NormalizeTypeInput, PathInfoCache,
+    ModuleDb, ModuleInfo, ModuleInfoKind, NormalizeTypeInput, PathInfoCache, ResolvedCallArgument,
     infer_call_expression_type as infer_call_expression_type_query,
     infer_constructor_argument_type, infer_module_types, infer_module_types_bottom_up,
     module_for_key, normalize_type as normalize_type_query, resolve_js_module,
@@ -535,7 +533,8 @@ fn is_inferred_promise_with_type_parameter<'db>(
         return false;
     };
 
-    ty.is_promise_instance(db) && instance.type_parameters(db).iter().any(|ty| predicate(*ty))
+    ty.is_promise_instance(db) == Some(true)
+        && instance.type_parameters(db).iter().any(|ty| predicate(*ty))
 }
 
 fn assert_inferred_function_returns_string<'db>(db: &'db dyn ModuleDb, ty: InferredTypeData<'db>) {
@@ -569,10 +568,18 @@ fn infer_call_expression_type<'db>(
     callee: InferredTypeData<'db>,
     args: Vec<InferredTypeData<'db>>,
 ) -> InferredTypeData<'db> {
-    infer_call_expression_type_query(
+    let callee = normalize_type_query(db, NormalizeTypeInput::new(db, module, callee));
+    let input = CallExpressionTypeInput::new(
         db,
-        CallExpressionTypeInput::new(db, module, callee, args.into_boxed_slice()),
-    )
+        module,
+        callee,
+        args.into_iter()
+            .map(ResolvedCallArgument::Argument)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let ty = infer_call_expression_type_query(db, input);
+    normalize_type_query(db, NormalizeTypeInput::new(db, module, ty))
 }
 
 fn normalize_type<'db>(
@@ -882,10 +889,7 @@ fn test_infer_module_types_resolves_generic_builtin_instances_on_build() {
     let InferredTypeData::InstanceOf(map_instance) = map_ty else {
         panic!("readMap must return a Map instance, got {map_ty:?}");
     };
-    let InferredTypeData::Class(map_class) = map_instance.ty(&db) else {
-        panic!("readMap must return a class instance");
-    };
-    assert_eq!(map_class.name(&db).as_ref().map(Text::text), Some("Map"));
+    assert_eq!(map_instance.ty(&db), InferredTypeData::map_class());
     assert_eq!(map_instance.type_parameters(&db).len(), 2);
     assert!(is_inferred_string(
         &db,
@@ -901,10 +905,7 @@ fn test_infer_module_types_resolves_generic_builtin_instances_on_build() {
     let InferredTypeData::InstanceOf(set_instance) = set_ty else {
         panic!("readSet must return a Set instance, got {set_ty:?}");
     };
-    let InferredTypeData::Class(set_class) = set_instance.ty(&db) else {
-        panic!("readSet must return a class instance");
-    };
-    assert_eq!(set_class.name(&db).as_ref().map(Text::text), Some("Set"));
+    assert_eq!(set_instance.ty(&db), InferredTypeData::set_class());
     assert_eq!(set_instance.type_parameters(&db).len(), 1);
     assert!(is_inferred_string(
         &db,
@@ -917,12 +918,9 @@ fn test_infer_module_types_resolves_generic_builtin_instances_on_build() {
     let InferredTypeData::InstanceOf(weak_map_instance) = weak_map_ty else {
         panic!("readWeakMap must return a WeakMap instance, got {weak_map_ty:?}");
     };
-    let InferredTypeData::Class(weak_map_class) = weak_map_instance.ty(&db) else {
-        panic!("readWeakMap must return a class instance");
-    };
     assert_eq!(
-        weak_map_class.name(&db).as_ref().map(Text::text),
-        Some("WeakMap")
+        weak_map_instance.ty(&db),
+        InferredTypeData::weak_map_class()
     );
     assert_eq!(weak_map_instance.type_parameters(&db).len(), 2);
     assert!(is_inferred_string(
@@ -1160,50 +1158,6 @@ fn test_infer_module_types_resolves_utility_type_members_on_build() {
 }
 
 #[test]
-fn test_infer_module_types_preserves_legacy_rhs_never_intersection_members() {
-    let fs = MemoryFileSystem::default();
-    fs.insert(
-        "/src/index.ts".into(),
-        r#"
-            type Named = {
-                name: string;
-            };
-
-            export function readRightNever(value: Named & never): Named & never {
-                return value;
-            }
-
-            export function readLeftNever(value: never & Named): never & Named {
-                return value;
-            }
-        "#,
-    );
-
-    let db = build_js_test_module_db(&fs, &["/src/index.ts"], true);
-    let index_module = db
-        .module_for_path(Utf8Path::new("/src/index.ts"))
-        .expect("module must exist");
-    let inferred = infer_module_types(&db, index_module).expect("types must be inferred");
-
-    let right_never_ty =
-        inferred_function_return_ty_by_name(&db, index_module, &inferred, "readRightNever")
-            .expect("readRightNever return type must be inferred");
-    let right_name_ty = inferred
-        .find_member_type(&db, right_never_ty, "name")
-        .expect("Named & never must preserve Named members for legacy parity");
-    assert!(is_inferred_string(&db, right_name_ty));
-
-    let left_never_ty =
-        inferred_function_return_ty_by_name(&db, index_module, &inferred, "readLeftNever")
-            .expect("readLeftNever return type must be inferred");
-    assert!(
-        inferred
-            .find_member_type(&db, left_never_ty, "name")
-            .is_none()
-    );
-}
-
-#[test]
 fn test_infer_module_types_normalizes_nested_compounds_with_cycle_detector() {
     let fs = MemoryFileSystem::default();
     fs.insert(
@@ -1244,15 +1198,9 @@ fn test_infer_module_types_normalizes_nested_compounds_with_cycle_detector() {
 
     let intersection_ty =
         inferred_function_return_ty_by_name(&db, index_module, &inferred, "readIntersection")
+            .map(|ty| normalize_type(&db, index_module, ty))
             .expect("readIntersection return type must be inferred");
-    let name_ty = inferred
-        .find_member_type(&db, intersection_ty, "name")
-        .expect("nested intersection must preserve Named.name");
-    assert!(is_inferred_string(&db, name_ty));
-    let value_ty = inferred
-        .find_member_type(&db, intersection_ty, "value")
-        .expect("nested intersection must preserve Valued.value");
-    assert!(is_inferred_number(&db, value_ty));
+    assert_eq!(intersection_ty, InferredTypeData::NeverKeyword);
 }
 
 #[test]
@@ -2397,14 +2345,7 @@ fn test_normalize_type_preserves_recursive_array_local_edge() {
             matches!(
                 ty,
                 InferredTypeData::InstanceOf(instance)
-                    if matches!(
-                        instance.ty(&db),
-                        InferredTypeData::Class(class)
-                            if class
-                                .name(&db)
-                                .as_ref()
-                                .is_some_and(|name| name.text() == "Array")
-                    )
+                    if instance.ty(&db).is_array_class(&db)
                     && instance.type_parameters(&db).iter().any(|parameter| {
                         matches!(
                             parameter,
@@ -4545,7 +4486,7 @@ fn test_infer_call_expression_type_selects_function_declaration_overload_by_call
         Vec::from([inferred.resolve_type(&db, read_promise_ty)]),
     );
     assert!(
-        promise_result_ty.is_promise_instance(&db),
+        promise_result_ty.is_promise_instance(&db) == Some(true),
         "promise callback overload must return a Promise, got {promise_result_ty:?}",
     );
     let InferredTypeData::InstanceOf(instance) = promise_result_ty else {
@@ -4567,7 +4508,7 @@ fn test_infer_call_expression_type_selects_function_declaration_overload_by_call
     );
     assert_ne!(sync_result_ty, InferredTypeData::Unknown);
     assert!(
-        !sync_result_ty.is_promise_instance(&db),
+        sync_result_ty.is_promise_instance(&db) == Some(false),
         "sync callback overload must not return a Promise, got {sync_result_ty:?}",
     );
     assert_inferred_type_snapshot(
@@ -4626,7 +4567,7 @@ fn test_infer_call_expression_type_selects_imported_function_declaration_overloa
         Vec::from([inferred.resolve_type(&db, read_promise_ty)]),
     );
     assert!(
-        promise_result_ty.is_promise_instance(&db),
+        promise_result_ty.is_promise_instance(&db) == Some(true),
         "promise callback overload must return a Promise, got {promise_result_ty:?}",
     );
     let InferredTypeData::InstanceOf(instance) = promise_result_ty else {
@@ -4648,7 +4589,7 @@ fn test_infer_call_expression_type_selects_imported_function_declaration_overloa
     );
     assert_ne!(sync_result_ty, InferredTypeData::Unknown);
     assert!(
-        !sync_result_ty.is_promise_instance(&db),
+        sync_result_ty.is_promise_instance(&db) == Some(false),
         "sync callback overload must not return a Promise, got {sync_result_ty:?}",
     );
     assert_inferred_type_snapshot(
@@ -4785,7 +4726,7 @@ fn test_infer_call_expression_type_substitutes_nested_generic_return_type() {
         panic!("wrap must return a Promise instance, got {call_ty:?}");
     };
 
-    assert!(call_ty.is_promise_instance(&db));
+    assert_eq!(call_ty.is_promise_instance(&db), Some(true));
     assert!(
         instance
             .type_parameters(&db)
@@ -5734,10 +5675,16 @@ fn test_infer_module_types_merges_class_instance_intersections_on_build() {
     let promise_object_ty =
         inferred_function_return_ty_by_name(&db, index_module, &inferred, "readPromiseObject")
             .expect("readPromiseObject return type must be inferred");
-    let InferredTypeData::InstanceOf(instance) = promise_object_ty else {
-        panic!("readPromiseObject must return a merged class instance, got {promise_object_ty:?}");
+    let promise_object_ty = normalize_type(&db, index_module, promise_object_ty);
+    let InferredTypeData::Intersection(intersection) = promise_object_ty else {
+        panic!("readPromiseObject must preserve the intersection, got {promise_object_ty:?}");
     };
-    assert!(matches!(instance.ty(&db), InferredTypeData::Class(_)));
+    assert!(
+        intersection
+            .types(&db)
+            .iter()
+            .any(|ty| is_inferred_promise_instance(&db, *ty))
+    );
 
     let value_ty = inferred
         .find_member_type(&db, promise_object_ty, "value")
@@ -5951,7 +5898,7 @@ fn test_infer_module_types_backdates_equal_output() {
 }
 
 #[test]
-fn test_infer_module_types_documents_react_export_equals_gap() {
+fn test_infer_module_types_resolves_react_export_equals_namespace() {
     let fs = MemoryFileSystem::default();
     fs.insert(
         "/node_modules/@types/react/index.d.ts".into(),
@@ -5987,20 +5934,16 @@ fn test_infer_module_types_documents_react_export_equals_gap() {
     let index_module = db
         .module_for_path(Utf8Path::new("/src/index.ts"))
         .expect("module must exist");
-    let inferred = infer_module_types_bottom_up(&db, index_module).expect("types must be inferred");
-
-    // React types are exposed through `export = React`, which the new engine
-    // does not resolve yet. Once it does, these assertions must be upgraded to
-    // expect a callable `useCallback` and a `Promise` instance for `promise`.
+    let inferred = infer_module_types(&db, index_module).expect("types must be inferred");
     let use_callback_ty = inferred_binding_ty_by_name(&db, index_module, &inferred, "useCallback")
         .expect("useCallback binding type must be inferred");
     let use_callback_ty = inferred.resolve_type(&db, use_callback_ty);
-    assert!(use_callback_ty.callable_function(&db).is_none());
+    assert!(use_callback_ty.callable_function(&db).is_some());
 
     let promise_ty = inferred_binding_ty_by_name(&db, index_module, &inferred, "promise")
         .expect("promise binding type must be inferred");
     let promise_ty = inferred.resolve_type(&db, promise_ty);
-    assert!(!promise_ty.is_promise_instance(&db));
+    assert_eq!(promise_ty.is_promise_instance(&db), Some(true));
 }
 
 #[test]

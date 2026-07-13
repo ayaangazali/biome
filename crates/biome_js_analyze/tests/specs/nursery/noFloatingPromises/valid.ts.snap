@@ -261,4 +261,8 @@ async function floatingArray() {
   await Promise.all([1, 2, 3].map((x) => Promise.resolve(x + 1)));
 }
 
+declare function readConstrained<T extends string>(value: T): Promise<void>;
+declare function readConstrained(value: number): number;
+readConstrained(1);
+
 ```
