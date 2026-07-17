@@ -181,7 +181,7 @@ impl<'db> ResolutionCtx<'db, '_> {
         }
 
         if !self.in_progress.insert(type_id) {
-            return InferredTypeData::Unknown;
+            return self.local_type(type_id);
         }
 
         let js_info = self.js_info;

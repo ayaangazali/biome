@@ -1599,6 +1599,20 @@ fn infer_generic_return_type<'db>(
         }
     }
 
+    for type_parameter in function.type_parameters(db) {
+        if let InferredTypeData::Generic(generic) = type_parameter
+            && let Some(default) = generic.default(db)
+        {
+            return_ty = return_ty.substitute_type(
+                db,
+                InferredTypeSubstitution {
+                    generic: *type_parameter,
+                    replacement: default,
+                },
+            );
+        }
+    }
+
     return_ty
 }
 
