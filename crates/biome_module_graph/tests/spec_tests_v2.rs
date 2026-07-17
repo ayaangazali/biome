@@ -12,6 +12,7 @@ use biome_js_parser::{JsParserOptions, parse};
 use biome_js_type_info::{
     InferredType, format_inferred_type,
     interned_types::{
+        CallArgumentType as InferredCallArgumentType,
         FunctionParameter as InferredFunctionParameter, InternedInterface as InferredInterface,
         InternedMergedReference as InferredMergedReference, InternedUnion as InferredUnion,
         Literal as InferredLiteral, LocalTypeId as InferredLocalTypeId,
@@ -22,11 +23,11 @@ use biome_js_type_info::{
 use biome_json_parser::{JsonParserOptions, parse_json};
 use biome_languages::JsFileSource;
 use biome_module_graph::{
-    CallExpressionTypeInput, InferredModuleTypes, JsExport, JsOwnExport, ModuleDb, ModuleInfo,
-    ModuleInfoKind, NormalizeTypeInput, PathInfoCache,
-    infer_call_expression_type as infer_call_expression_type_query, infer_module_types,
-    infer_module_types_bottom_up, module_for_key, normalize_type as normalize_type_query,
-    resolve_js_module,
+    CallArgumentTypeInput, CallExpressionTypeInput, InferredModuleTypes, JsExport, JsOwnExport,
+    ModuleDb, ModuleInfo, ModuleInfoKind, NormalizeTypeInput, PathInfoCache,
+    infer_call_expression_type as infer_call_expression_type_query,
+    infer_constructor_argument_type, infer_module_types, infer_module_types_bottom_up,
+    module_for_key, normalize_type as normalize_type_query, resolve_js_module,
 };
 use biome_package::{Dependencies, PackageJson};
 use biome_project_layout::ProjectLayout;
@@ -5056,6 +5057,88 @@ fn test_infer_call_expression_type_substitutes_generic_from_callback_promise_ret
         "test_infer_call_expression_type_substitutes_generic_from_callback_promise_return_type",
         &db,
         &fs,
+    );
+}
+
+#[test]
+fn test_infer_call_expression_type_substitutes_generic_from_callback_promise_union_return_type() {
+    let fs = MemoryFileSystem::default();
+    fs.insert(
+        "/src/index.ts".into(),
+        r#"
+            export function unwrap<T>(cb: () => T | Promise<T>): T {
+                return undefined as T;
+            }
+
+            export function readNumber(): Promise<number> {
+                return Promise.resolve(1);
+            }
+        "#,
+    );
+
+    let db = build_js_test_module_db(&fs, &["/src/index.ts"], true);
+    let module = db
+        .module_for_path(Utf8Path::new("/src/index.ts"))
+        .expect("module must exist");
+    let inferred = infer_module_types(&db, module).expect("types must be inferred");
+    let unwrap_ty = inferred_binding_ty_by_name(&db, module, &inferred, "unwrap")
+        .expect("unwrap binding type must be inferred");
+    let read_number_ty = inferred_binding_ty_by_name(&db, module, &inferred, "readNumber")
+        .expect("readNumber binding type must be inferred");
+    let call_ty = infer_call_expression_type(
+        &db,
+        module,
+        inferred.resolve_type(&db, unwrap_ty),
+        Vec::from([inferred.resolve_type(&db, read_number_ty)]),
+    );
+
+    assert!(is_inferred_number(&db, call_ty));
+    assert_inferred_type_snapshot(
+        "test_infer_call_expression_type_substitutes_generic_from_callback_promise_union_return_type",
+        &db,
+        &fs,
+    );
+}
+
+#[test]
+fn test_infer_constructor_argument_type_selects_overload_by_arity() {
+    let fs = MemoryFileSystem::default();
+    fs.insert(
+        "/src/index.ts".into(),
+        r#"
+            export class Consumer {
+                constructor(callback: () => void);
+                constructor(callback: () => Promise<void>, marker: number);
+                constructor(_callback: (() => void) | (() => Promise<void>), _marker?: number) {}
+            }
+            export const callback = async () => {};
+        "#,
+    );
+
+    let db = build_js_test_module_db(&fs, &["/src/index.ts"], true);
+    let module = db
+        .module_for_path(Utf8Path::new("/src/index.ts"))
+        .expect("module must exist");
+    let inferred = infer_module_types(&db, module).expect("types must be inferred");
+    let consumer = inferred_binding_ty_by_name(&db, module, &inferred, "Consumer")
+        .expect("Consumer binding type must be inferred");
+    let callback = inferred_binding_ty_by_name(&db, module, &inferred, "callback")
+        .expect("callback binding type must be inferred");
+    let input = CallArgumentTypeInput::new(
+        &db,
+        inferred.resolve_type(&db, consumer),
+        Vec::from([InferredCallArgumentType::Argument(
+            inferred.resolve_type(&db, callback),
+        )])
+        .into_boxed_slice(),
+        0,
+    );
+    let expected = infer_constructor_argument_type(&db, input)
+        .expect("constructor expected type must be inferred");
+
+    assert!(
+        InferredType::new(&db, expected).function_returns_void(),
+        "expected void callback, got {expected:?}"
     );
 }
 

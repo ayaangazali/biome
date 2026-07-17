@@ -24,6 +24,7 @@ use biome_css_syntax::{TextRange, TextSize};
 use biome_js_type_info::{
     ImportSymbol, RawTypeData, TypeReference, TypeResolverLevel,
     interned_types::{
+        CallArgumentType as InferredCallArgumentType,
         FunctionParameter as InferredFunctionParameter, InternedFunction as InferredFunction,
         InternedMergedReference as InferredMergedReference, InternedTuple as InferredTuple,
         Literal as InferredLiteral, LocalTypeHandle as InferredLocalTypeHandle,
@@ -342,6 +343,16 @@ fn infer_call_signature_type<'db>(
     members: &[InferredTypeMember<'db>],
     args: &[ResolvedCallArgument<'db>],
 ) -> Option<InferredTypeData<'db>> {
+    select_call_signature(db, members, args, None)
+        .and_then(|function| infer_function_return_type(db, function, args))
+}
+
+fn select_call_signature<'db>(
+    db: &'db dyn ModuleDb,
+    members: &[InferredTypeMember<'db>],
+    args: &[ResolvedCallArgument<'db>],
+    ignored_argument_index: Option<usize>,
+) -> Option<InferredFunction<'db>> {
     let signatures = members
         .iter()
         .filter(|member| member.kind.is_call_signature())
@@ -349,15 +360,284 @@ fn infer_call_signature_type<'db>(
         .collect::<Vec<_>>();
 
     if signatures.len() < 2 {
-        return signatures
-            .first()
-            .and_then(|function| infer_function_return_type(db, *function, args));
+        return signatures.first().copied();
     }
 
     signatures
         .into_iter()
-        .find(|function| signature_accepts_arguments(db, *function, args))
-        .and_then(|function| infer_function_return_type(db, function, args))
+        .find(|function| signature_accepts_arguments(db, *function, args, ignored_argument_index))
+}
+
+/// The data needed to find the parameter type for one call argument.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct CallArgumentTypeInput<'db> {
+    pub callee: InferredTypeData<'db>,
+    #[returns(ref)]
+    pub args: Box<[InferredCallArgumentType<'db>]>,
+    pub argument_index: usize,
+}
+
+/// Returns the parameter type selected for a call argument.
+///
+/// The requested argument is ignored while selecting an overload because this
+/// query is finding the expected type for that argument.
+#[salsa::tracked]
+pub fn infer_call_argument_type<'db>(
+    db: &'db dyn ModuleDb,
+    input: CallArgumentTypeInput<'db>,
+) -> Option<InferredTypeData<'db>> {
+    let args = resolved_call_arguments(input.args(db));
+    infer_function_argument_type(db, input.callee(db), &args, input.argument_index(db))
+}
+
+/// Returns the constructor parameter type selected for a call argument.
+#[salsa::tracked]
+pub fn infer_constructor_argument_type<'db>(
+    db: &'db dyn ModuleDb,
+    input: CallArgumentTypeInput<'db>,
+) -> Option<InferredTypeData<'db>> {
+    let args = resolved_call_arguments(input.args(db));
+    infer_constructor_argument_type_inner(db, input.callee(db), &args, input.argument_index(db))
+}
+
+fn resolved_call_arguments<'db>(
+    args: &[InferredCallArgumentType<'db>],
+) -> Vec<ResolvedCallArgument<'db>> {
+    args.iter()
+        .map(|argument| match argument {
+            InferredCallArgumentType::Argument(ty) => ResolvedCallArgument::Argument(*ty),
+            InferredCallArgumentType::Spread(ty) => ResolvedCallArgument::Spread(*ty),
+        })
+        .collect()
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn infer_function_argument_type<'db>(
+    db: &'db dyn ModuleDb,
+    callee: InferredTypeData<'db>,
+    args: &[ResolvedCallArgument<'db>],
+    argument_index: usize,
+) -> Option<InferredTypeData<'db>> {
+    match callee {
+        InferredTypeData::Function(function) => {
+            parameter_for_argument(function.parameters(db), argument_index)
+                .map(|parameter| parameter_argument_type(db, parameter))
+        }
+        InferredTypeData::InstanceOf(instance) => {
+            let target = instance.ty(db);
+            let substitutions =
+                substitutions_for_instance(db, target, instance.type_parameters(db), &[]);
+            let target = apply_substitutions_to_root_body(db, target, &substitutions);
+            infer_function_argument_type(db, target, args, argument_index)
+        }
+        InferredTypeData::Interface(interface) => {
+            let function =
+                select_call_signature(db, interface.members(db), args, Some(argument_index))?;
+            parameter_for_argument(function.parameters(db), argument_index)
+                .map(|parameter| parameter_argument_type(db, parameter))
+        }
+        InferredTypeData::Object(object) => {
+            let function =
+                select_call_signature(db, object.members(db), args, Some(argument_index))?;
+            parameter_for_argument(function.parameters(db), argument_index)
+                .map(|parameter| parameter_argument_type(db, parameter))
+        }
+        InferredTypeData::Union(union) => collected_type_result(
+            db,
+            union
+                .types(db)
+                .iter()
+                .map(|callee| infer_function_argument_type(db, *callee, args, argument_index))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        InferredTypeData::TypeofType(typeof_type) => {
+            infer_function_argument_type(db, typeof_type.ty(db), args, argument_index)
+        }
+        InferredTypeData::TypeofValue(typeof_value) => {
+            infer_function_argument_type(db, typeof_value.ty(db), args, argument_index)
+        }
+        InferredTypeData::Unknown
+        | InferredTypeData::Divergent(_)
+        | InferredTypeData::Global
+        | InferredTypeData::BigInt
+        | InferredTypeData::Boolean
+        | InferredTypeData::Null
+        | InferredTypeData::Number
+        | InferredTypeData::String
+        | InferredTypeData::Symbol
+        | InferredTypeData::Undefined
+        | InferredTypeData::Conditional
+        | InferredTypeData::Class(_)
+        | InferredTypeData::Constructor(_)
+        | InferredTypeData::Module(_)
+        | InferredTypeData::Namespace(_)
+        | InferredTypeData::Tuple(_)
+        | InferredTypeData::Generic(_)
+        | InferredTypeData::Local(_)
+        | InferredTypeData::Intersection(_)
+        | InferredTypeData::TypeOperator(_)
+        | InferredTypeData::Literal(_)
+        | InferredTypeData::MergedReference(_)
+        | InferredTypeData::TypeofExpression(_)
+        | InferredTypeData::AnyKeyword
+        | InferredTypeData::NeverKeyword
+        | InferredTypeData::ObjectKeyword
+        | InferredTypeData::ThisKeyword
+        | InferredTypeData::UnknownKeyword
+        | InferredTypeData::VoidKeyword => None,
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn infer_constructor_argument_type_inner<'db>(
+    db: &'db dyn ModuleDb,
+    callee: InferredTypeData<'db>,
+    args: &[ResolvedCallArgument<'db>],
+    argument_index: usize,
+) -> Option<InferredTypeData<'db>> {
+    match callee {
+        InferredTypeData::Class(class) => {
+            select_constructor_argument_type(db, class.members(db), args, argument_index)
+        }
+        InferredTypeData::Constructor(constructor) => {
+            let parameters = constructor
+                .parameters(db)
+                .iter()
+                .map(|parameter| parameter.parameter.clone())
+                .collect::<Vec<_>>();
+            parameter_for_argument(&parameters, argument_index)
+                .map(|parameter| parameter_argument_type(db, parameter))
+        }
+        InferredTypeData::InstanceOf(instance) => {
+            let target = instance.ty(db);
+            let substitutions =
+                substitutions_for_instance(db, target, instance.type_parameters(db), &[]);
+            let target = apply_substitutions_to_root_body(db, target, &substitutions);
+            infer_constructor_argument_type_inner(db, target, args, argument_index)
+        }
+        InferredTypeData::Union(union) => collected_type_result(
+            db,
+            union
+                .types(db)
+                .iter()
+                .map(|callee| {
+                    infer_constructor_argument_type_inner(db, *callee, args, argument_index)
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        InferredTypeData::TypeofType(typeof_type) => {
+            infer_constructor_argument_type_inner(db, typeof_type.ty(db), args, argument_index)
+        }
+        InferredTypeData::TypeofValue(typeof_value) => {
+            infer_constructor_argument_type_inner(db, typeof_value.ty(db), args, argument_index)
+        }
+        InferredTypeData::Unknown
+        | InferredTypeData::Divergent(_)
+        | InferredTypeData::Global
+        | InferredTypeData::BigInt
+        | InferredTypeData::Boolean
+        | InferredTypeData::Null
+        | InferredTypeData::Number
+        | InferredTypeData::String
+        | InferredTypeData::Symbol
+        | InferredTypeData::Undefined
+        | InferredTypeData::Conditional
+        | InferredTypeData::Function(_)
+        | InferredTypeData::Interface(_)
+        | InferredTypeData::Module(_)
+        | InferredTypeData::Namespace(_)
+        | InferredTypeData::Object(_)
+        | InferredTypeData::Tuple(_)
+        | InferredTypeData::Generic(_)
+        | InferredTypeData::Local(_)
+        | InferredTypeData::Intersection(_)
+        | InferredTypeData::TypeOperator(_)
+        | InferredTypeData::Literal(_)
+        | InferredTypeData::MergedReference(_)
+        | InferredTypeData::TypeofExpression(_)
+        | InferredTypeData::AnyKeyword
+        | InferredTypeData::NeverKeyword
+        | InferredTypeData::ObjectKeyword
+        | InferredTypeData::ThisKeyword
+        | InferredTypeData::UnknownKeyword
+        | InferredTypeData::VoidKeyword => None,
+    }
+}
+
+fn select_constructor_argument_type<'db>(
+    db: &'db dyn ModuleDb,
+    members: &[InferredTypeMember<'db>],
+    args: &[ResolvedCallArgument<'db>],
+    argument_index: usize,
+) -> Option<InferredTypeData<'db>> {
+    let signatures = members
+        .iter()
+        .filter(|member| member.kind.is_constructor())
+        .filter_map(|member| constructor_signature_parameters(db, member.ty))
+        .collect::<Vec<_>>();
+
+    let parameters = if signatures.len() < 2 {
+        signatures.first()?
+    } else {
+        signatures.iter().find(|parameters| {
+            parameters_accept_arguments(db, parameters, args, Some(argument_index))
+        })?
+    };
+
+    parameter_for_argument(parameters, argument_index)
+        .map(|parameter| parameter_argument_type(db, parameter))
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn constructor_signature_parameters<'db>(
+    db: &'db dyn ModuleDb,
+    ty: InferredTypeData<'db>,
+) -> Option<Box<[InferredFunctionParameter<'db>]>> {
+    match ty {
+        InferredTypeData::Constructor(constructor) => Some(
+            constructor
+                .parameters(db)
+                .iter()
+                .map(|parameter| parameter.parameter.clone())
+                .collect(),
+        ),
+        InferredTypeData::Function(function) => Some(function.parameters(db).clone()),
+        InferredTypeData::Unknown
+        | InferredTypeData::Divergent(_)
+        | InferredTypeData::Global
+        | InferredTypeData::BigInt
+        | InferredTypeData::Boolean
+        | InferredTypeData::Null
+        | InferredTypeData::Number
+        | InferredTypeData::String
+        | InferredTypeData::Symbol
+        | InferredTypeData::Undefined
+        | InferredTypeData::Conditional
+        | InferredTypeData::Class(_)
+        | InferredTypeData::Interface(_)
+        | InferredTypeData::Module(_)
+        | InferredTypeData::Namespace(_)
+        | InferredTypeData::Object(_)
+        | InferredTypeData::Tuple(_)
+        | InferredTypeData::Generic(_)
+        | InferredTypeData::Local(_)
+        | InferredTypeData::Intersection(_)
+        | InferredTypeData::Union(_)
+        | InferredTypeData::TypeOperator(_)
+        | InferredTypeData::Literal(_)
+        | InferredTypeData::InstanceOf(_)
+        | InferredTypeData::MergedReference(_)
+        | InferredTypeData::TypeofExpression(_)
+        | InferredTypeData::TypeofType(_)
+        | InferredTypeData::TypeofValue(_)
+        | InferredTypeData::AnyKeyword
+        | InferredTypeData::NeverKeyword
+        | InferredTypeData::ObjectKeyword
+        | InferredTypeData::ThisKeyword
+        | InferredTypeData::UnknownKeyword
+        | InferredTypeData::VoidKeyword => None,
+    }
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
@@ -365,8 +645,17 @@ fn signature_accepts_arguments<'db>(
     db: &'db dyn ModuleDb,
     function: InferredFunction<'db>,
     args: &[ResolvedCallArgument<'db>],
+    ignored_argument_index: Option<usize>,
 ) -> bool {
-    let parameters = function.parameters(db);
+    parameters_accept_arguments(db, function.parameters(db), args, ignored_argument_index)
+}
+
+fn parameters_accept_arguments<'db>(
+    db: &'db dyn ModuleDb,
+    parameters: &[InferredFunctionParameter<'db>],
+    args: &[ResolvedCallArgument<'db>],
+    ignored_argument_index: Option<usize>,
+) -> bool {
     let mut pending = Vec::from([(0, 0)]);
     let mut seen = FxHashSet::default();
 
@@ -384,6 +673,20 @@ fn signature_accepts_arguments<'db>(
             }
             continue;
         };
+
+        if ignored_argument_index == Some(argument_index) {
+            let Some(parameter) = parameter_for_argument(parameters, parameter_index) else {
+                continue;
+            };
+            if matches!(argument, ResolvedCallArgument::Optional(_)) {
+                pending.push((parameter_index, argument_index + 1));
+            }
+            pending.push((
+                next_parameter_index(parameter, parameter_index),
+                argument_index + 1,
+            ));
+            continue;
+        }
 
         match argument {
             ResolvedCallArgument::Argument(arg_ty) => push_consumed_argument_state(
@@ -426,7 +729,7 @@ fn signature_accepts_arguments<'db>(
 #[deny(clippy::wildcard_enum_match_arm)]
 fn push_consumed_argument_state<'db>(
     db: &'db dyn ModuleDb,
-    parameters: &'db [InferredFunctionParameter<'db>],
+    parameters: &[InferredFunctionParameter<'db>],
     parameter_index: usize,
     next_argument_index: usize,
     arg_ty: InferredTypeData<'db>,
@@ -448,7 +751,7 @@ fn push_consumed_argument_state<'db>(
 #[deny(clippy::wildcard_enum_match_arm)]
 fn push_consumed_spread_state<'db>(
     db: &'db dyn ModuleDb,
-    parameters: &'db [InferredFunctionParameter<'db>],
+    parameters: &[InferredFunctionParameter<'db>],
     parameter_index: usize,
     argument_index: usize,
     arg_ty: InferredTypeData<'db>,
@@ -491,8 +794,8 @@ fn argument_satisfies_parameter<'db>(
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn remaining_parameters_accept_zero<'db>(
-    parameters: &'db [InferredFunctionParameter<'db>],
+fn remaining_parameters_accept_zero(
+    parameters: &[InferredFunctionParameter<'_>],
     parameter_index: usize,
 ) -> bool {
     parameters
@@ -502,10 +805,10 @@ fn remaining_parameters_accept_zero<'db>(
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn parameter_for_argument<'db>(
-    parameters: &'db [InferredFunctionParameter<'db>],
+fn parameter_for_argument<'a, 'db>(
+    parameters: &'a [InferredFunctionParameter<'db>],
     index: usize,
-) -> Option<&'db InferredFunctionParameter<'db>> {
+) -> Option<&'a InferredFunctionParameter<'db>> {
     parameters
         .get(index)
         .or_else(|| parameters.last().filter(|parameter| parameter.is_rest()))
@@ -592,6 +895,18 @@ fn argument_may_match_parameter<'db>(
         }
         remaining_steps -= 1;
 
+        if parameter_ty == arg_ty {
+            pending.push(required_pairs);
+            continue;
+        }
+        if let (InferredTypeData::Literal(parameter), InferredTypeData::Literal(argument)) =
+            (parameter_ty, arg_ty)
+            && !matches!(parameter.literal(db), InferredLiteral::Object(_))
+            && !matches!(argument.literal(db), InferredLiteral::Object(_))
+        {
+            continue;
+        }
+
         let parameter_ty = literal_base_type(db, parameter_ty).unwrap_or(parameter_ty);
         let arg_ty = literal_base_type(db, arg_ty).unwrap_or(arg_ty);
 
@@ -634,11 +949,15 @@ fn argument_match_action<'db>(
     arg_ty: InferredTypeData<'db>,
 ) -> ArgumentMatchAction<'db> {
     match (parameter_ty, arg_ty) {
+        (InferredTypeData::Generic(generic), arg_ty) => generic
+            .constraint(db)
+            .map_or(ArgumentMatchAction::Match, |constraint| {
+                ArgumentMatchAction::All(Vec::from([(constraint, arg_ty)]))
+            }),
         (
             InferredTypeData::AnyKeyword
             | InferredTypeData::Unknown
             | InferredTypeData::UnknownKeyword
-            | InferredTypeData::Generic(_)
             | InferredTypeData::ThisKeyword,
             _,
         )
@@ -680,7 +999,7 @@ fn argument_match_action<'db>(
                 .map(|parameter_ty| (*parameter_ty, arg_ty))
                 .collect(),
         ),
-        (parameter_ty, InferredTypeData::Union(union)) => ArgumentMatchAction::Any(
+        (parameter_ty, InferredTypeData::Union(union)) => ArgumentMatchAction::All(
             union
                 .types(db)
                 .iter()
@@ -1274,13 +1593,65 @@ fn infer_generic_return_type<'db>(
         };
 
         for substitution in
-            parameter_return_ty.collect_generic_replacements(db, *argument_return_ty)
+            collect_callback_return_replacements(db, *parameter_return_ty, *argument_return_ty)
         {
             return_ty = return_ty.substitute_type(db, substitution);
         }
     }
 
     return_ty
+}
+
+/// Determines the value produced by a callback with a generic return type.
+///
+/// When a callback may return either `T` or `Promise<T>`, a Promise result uses
+/// its inner value. This prevents Promise methods from producing
+/// `Promise<Promise<T>>`.
+fn collect_callback_return_replacements<'db>(
+    db: &'db dyn ModuleDb,
+    parameter_return_ty: InferredTypeData<'db>,
+    argument_return_ty: InferredTypeData<'db>,
+) -> Vec<InferredTypeSubstitution<'db>> {
+    if let InferredTypeData::Union(union) = parameter_return_ty {
+        if let InferredTypeData::InstanceOf(argument) = argument_return_ty {
+            for parameter in union.types(db) {
+                let InferredTypeData::InstanceOf(parameter_instance) = parameter else {
+                    continue;
+                };
+                if parameter_instance.ty(db) == argument.ty(db)
+                    || parameter_instance.ty(db).is_promise_class(db)
+                        && argument.ty(db).is_promise_class(db)
+                {
+                    let replacements =
+                        parameter.collect_generic_replacements(db, argument_return_ty);
+                    if !replacements.is_empty() {
+                        return replacements;
+                    }
+                }
+            }
+        }
+
+        if let Some(generic) = union
+            .types(db)
+            .iter()
+            .find(|ty| ty.is_generic_reference(db))
+            && union.types(db).iter().any(|ty| {
+                matches!(
+                    ty,
+                    InferredTypeData::InstanceOf(instance)
+                        if instance.ty(db).is_promise_class(db)
+                            && instance.type_parameters(db).contains(generic)
+                )
+            })
+        {
+            return Vec::from([InferredTypeSubstitution {
+                generic: *generic,
+                replacement: argument_return_ty,
+            }]);
+        }
+    }
+
+    parameter_return_ty.collect_generic_replacements(db, argument_return_ty)
 }
 
 #[derive(Clone, Copy, Debug)]
